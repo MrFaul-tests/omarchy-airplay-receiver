@@ -5,7 +5,7 @@
   "version": "1.0.0",
   "author": "MrFaul-tests",
   "license": "GPL-3.0-or-later",
-  "description": "Turn your Omarchy desktop into an AirPlay receiver (UxPlay) for iPhone, iPad, and Mac — screen mirroring, YouTube/HLS casting with MPEG-TS continuity fixes, and AirPlay audio.",
+  "description": "Turn your Omarchy desktop into an AirPlay receiver (UxPlay) for iPhone, iPad, and Mac — screen mirroring, smooth YouTube/HLS casting with MPEG-TS continuity fixes, and AirPlay audio. If you find it useful, a star on GitHub is always appreciated!",
   "kinds": [
     "service",
     "bar-widget"
