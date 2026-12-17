@@ -377,10 +377,10 @@ Item {
   IpcHandler {
     target: "io.github.mrfaul-tests.airplay-receiver"
 
-    function toggle() { root.toggle() }
-    function start() { root.start() }
-    function stop() { root.stop() }
-    function status() {
+    function toggle(): void { root.toggle() }
+    function start(): void { root.start() }
+    function stop(): void { root.stop() }
+    function status(): string {
       return JSON.stringify({
         phase: root.phase,
         name: root.effectiveName,
