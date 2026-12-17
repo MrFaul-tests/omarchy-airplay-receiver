@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Hardware-agnostic runtime wrapper for Omarchy AirPlay Receiver (UxPlay).
+# No privileged operations, no systemd calls, no shared /tmp state.
+set -euo pipefail
+
+resolve_uxplay() {
+  local requested="${1:-}"
+  if [ -n "$requested" ]; then
+    if [ -x "$requested" ]; then
+      printf '%s\n' "$requested"
+      return 0
+    fi
+    if command -v "$requested" >/dev/null 2>&1; then
+      command -v "$requested"
+      return 0
+    fi
+    return 1
+  fi
+  if [ -x "$HOME/.local/bin/uxplay" ]; then
+    printf '%s\n' "$HOME/.local/bin/uxplay"
+    return 0
+  fi
+  if command -v uxplay >/dev/null 2>&1; then
+    command -v uxplay
+    return 0
+  fi
+  return 1
+}
+
+cmd="${1:-}"
+shift || true
+
+case "$cmd" in
+  probe)
+    requested="${1:-}"
+    bin=""
+    if bin="$(resolve_uxplay "$requested" 2>/dev/null)"; then
+      has_bin=1
+    else
+      has_bin=0
+    fi
+    if [ -S /run/avahi-daemon/socket ]; then
+      has_avahi=1
+    else
+      has_avahi=0
+    fi
+    host="$(hostname 2>/dev/null || uname -n 2>/dev/null || printf 'Omarchy')"
+    printf 'UXPLAY_BIN=%s\nHAS_UXPLAY=%d\nHAS_AVAHI=%d\nHOSTNAME=%s\n' \
+      "$bin" "$has_bin" "$has_avahi" "$host"
+    ;;
+
+  run)
+    requested_bin="${AIRPLAY_UXPLAY_PATH:-}"
+    if ! bin="$(resolve_uxplay "$requested_bin")"; then
+      printf 'ERROR:NO_UXPLAY\n' >&2
+      exit 127
+    fi
+
+    name="${AIRPLAY_NAME:-}"
+    if [ -z "$name" ]; then
+      name="$(hostname 2>/dev/null || uname -n 2>/dev/null || printf 'Omarchy')"
+    fi
+    # Strip control characters and bound length for safety
+    name="$(printf '%s' "$name" | tr -d '\000-\037\177' | cut -c1-63)"
+    [ -n "$name" ] || name="Omarchy"
+
+    args=(-n "$name" -nh)
+
+    if [ "${AIRPLAY_FIXED_PORTS:-1}" = "1" ]; then
+      args+=(-p)
+    fi
+    if [ "${AIRPLAY_HLS:-1}" = "1" ]; then
+      args+=(-hls)
+    fi
+    if [ "${AIRPLAY_FULLSCREEN:-1}" = "1" ]; then
+      args+=(-fs)
+    fi
+    if [ "${AIRPLAY_NOFREEZE:-1}" = "1" ]; then
+      args+=(-nofreeze)
+    fi
+    if [ "${AIRPLAY_H265:-0}" = "1" ]; then
+      args+=(-h265)
+    fi
+    if [ "${AIRPLAY_SW_DECODE:-0}" = "1" ]; then
+      args+=(-avdec)
+    fi
+
+    sink="${AIRPLAY_VIDEO_SINK:-auto}"
+    case "$sink" in
+      xvimagesink|waylandsink|glimagesink|vaapisink|vulkansink)
+        args+=(-vs "$sink")
+        ;;
+      auto|"")
+        ;;
+    esac
+
+    lang="${AIRPLAY_LANG:-}"
+    if [ -n "$lang" ] && [[ "$lang" =~ ^[A-Za-z0-9_:-]{1,32}$ ]]; then
+      args+=(-lang "$lang")
+    fi
+
+    aspect="${AIRPLAY_LANDSCAPE_ASPECT:-off}"
+    case "$aspect" in
+      1.78|1.97)
+        export UXPLAY_LANDSCAPE_ASPECT="$aspect"
+        args+=(-vc "videoconvert ! videocrop")
+        ;;
+      off|0|"")
+        export UXPLAY_LANDSCAPE_ASPECT=0
+        ;;
+      *)
+        export UXPLAY_LANDSCAPE_ASPECT=0
+        ;;
+    esac
+
+    hls_kbps="${AIRPLAY_HLS_KBPS:-8000}"
+    if [[ "$hls_kbps" =~ ^[0-9]+$ ]] && [ "$hls_kbps" -gt 0 ]; then
+      export UXPLAY_HLS_KBPS="$hls_kbps"
+    else
+      unset UXPLAY_HLS_KBPS || true
+    fi
+
+    hls_buf="${AIRPLAY_HLS_BUFFER_MS:-5000}"
+    if [[ "$hls_buf" =~ ^[0-9]+$ ]] && [ "$hls_buf" -ge 1000 ] && [ "$hls_buf" -le 30000 ]; then
+      export UXPLAY_HLS_BUFFER_MS="$hls_buf"
+    fi
+
+    if command -v stdbuf >/dev/null 2>&1; then
+      exec stdbuf -oL -eL "$bin" "${args[@]}"
+    else
+      exec "$bin" "${args[@]}"
+    fi
+    ;;
+
+  *)
+    printf 'usage: %s <probe [uxplay-path] | run>\n' "$0" >&2
+    exit 2
+    ;;
+esac

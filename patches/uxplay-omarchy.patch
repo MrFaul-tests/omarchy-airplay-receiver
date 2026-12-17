@@ -1,0 +1,1294 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f61868d..8b7ff1e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -19,6 +19,11 @@ if ( ( UNIX AND NOT APPLE ) OR USE_X11 )
+       message (STATUS "Will compile using X11 Libraries  (use cmake option -DNO_X11_DEPS=ON if X11 dependence is not wanted)" )
+       link_libraries( ${X11_LIBRARIES} )
+       include_directories( ${X11_INCLUDE_DIR} )
++      # local patch: Xrandr is used to open the video window on the primary monitor
++      if ( X11_Xrandr_FOUND )
++        link_libraries( ${X11_Xrandr_LIB} )
++        add_definitions( -DHAVE_XRANDR )
++      endif ()
+     else ()
+       message (STATUS "X11 libraries not found, will compile without X11 dependence" )
+     endif ()
+diff --git a/lib/airplay_video.c b/lib/airplay_video.c
+index 19505b2..bfecdbf 100644
+--- a/lib/airplay_video.c
++++ b/lib/airplay_video.c
+@@ -26,6 +26,9 @@
+ #include "raop.h"
+ #include "airplay_video.h"
+ 
++/* local patch: local names of media playlists in generic (non-YouTube) HLS, see adapt_generic_master_playlist() */
++#define GENERIC_HLS_LOCAL_PATH "/uxp/"
++
+ typedef enum playlist_type_e {
+     NONE,
+     VOD,
+@@ -651,6 +654,17 @@ char * get_media_playlist(airplay_video_t *airplay_video, int *count, float *dur
+     if (media_data_store == NULL) {
+         return NULL;
+     }
++    /* local patch: short local names "/uxp/<n>.m3u8" from adapt_generic_master_playlist() */
++    if (!strncmp(uri, GENERIC_HLS_LOCAL_PATH, strlen(GENERIC_HLS_LOCAL_PATH))) {
++        char *end = NULL;
++        long i = strtol(uri + strlen(GENERIC_HLS_LOCAL_PATH), &end, 10);
++        if (end && !strncmp(end, ".m3u8", 5) && i >= 0 && i < airplay_video->num_uri) {
++            *count = media_data_store[media_data_store[i].num].count;
++            *duration = media_data_store[media_data_store[i].num].duration;
++            return media_data_store[media_data_store[i].num].playlist;
++        }
++        return NULL;
++    }
+     for (int i = 0; i < airplay_video->num_uri; i++) {
+         if (strstr(media_data_store[i].uri, uri)) {
+             *count = media_data_store[media_data_store[i].num].count;
+@@ -741,6 +755,480 @@ int create_media_uri_table(const char *url_prefix, const char *master_playlist_d
+     return 0;
+ }
+ 
++/* local patch: generic (non-YouTube) HLS, e.g. Kinopoisk.  Such master playlists use relative URIs
++   ("/vod/.../index-v1.m3u8?...") that don't share the master playlist's prefix, so the YouTube-oriented
++   create_media_uri_table()/adjust_master_playlist() can't handle them.  This rewrites the master playlist:
++   - keeps only the highest-BANDWIDTH variant (from the first variant's AUDIO group) and only that audio
++     group: adaptive switching between resolutions makes the VA-API HEVC decoder show green frames, and
++     only two media playlists are fetched through the client instead of dozens of duplicates;
++   - drops I-frame playlists;
++   - replaces each remaining URI by a short local one, "<local_prefix>/uxp/<n>.m3u8"; entry n of
++     *uri_table is the absolute remote URI (query included) that the client fetches via FCUP.  */
++
++typedef struct {
++    char *str;
++    size_t len;
++    size_t cap;
++} strbuf_t;
++
++static void strbuf_append(strbuf_t *buf, const char *str, size_t len) {
++    if (buf->len + len + 1 > buf->cap) {
++        buf->cap = 2 * (buf->len + len + 1);
++        buf->str = (char *) realloc(buf->str, buf->cap);
++        if (!buf->str) {
++            printf("Memory allocation failure (strbuf)\n");
++            exit(1);
++        }
++    }
++    memcpy(buf->str + buf->len, str, len);
++    buf->len += len;
++    buf->str[buf->len] = '\0';
++}
++
++/* value of attribute name (e.g. "RESOLUTION=" or "AUDIO=") in an #EXT-X tag line, quotes removed; must be freed */
++static char *hls_attribute(const char *line, const char *name) {
++    const char *ptr = strstr(line, name);
++    /* the attribute name must start the attribute list or follow a comma */
++    while (ptr && ptr != line && ptr[-1] != ':' && ptr[-1] != ',') {
++        ptr = strstr(ptr + 1, name);
++    }
++    if (!ptr) {
++        return NULL;
++    }
++    ptr += strlen(name);
++    const char *end;
++    if (*ptr == '"') {
++        ptr++;
++        end = strchr(ptr, '"');
++    } else {
++        end = strchr(ptr, ',');
++    }
++    if (!end) {
++        end = ptr + strlen(ptr);
++    }
++    char *value = (char *) calloc(end - ptr + 1, sizeof(char));
++    if (!value) {
++        printf("Memory allocation failure (hls attribute)\n");
++        exit(1);
++    }
++    memcpy(value, ptr, end - ptr);
++    return value;
++}
++
++/* resolve uri relative to master_url; result must be freed */
++static char *resolve_hls_uri(const char *uri, const char *master_url) {
++    size_t prefix_len = 0;
++    if (!strstr(uri, "://")) {
++        const char *host = strstr(master_url, "://");
++        host = host ? host + 3 : master_url;
++        if (uri[0] == '/') {
++            /* root-relative: scheme://host */
++            const char *path = strchr(host, '/');
++            prefix_len = path ? (size_t) (path - master_url) : strlen(master_url);
++        } else {
++            /* relative to the directory of the master playlist (ignoring its query) */
++            const char *query = strchr(host, '?');
++            size_t end = query ? (size_t) (query - master_url) : strlen(master_url);
++            while (end > (size_t) (host - master_url) && master_url[end - 1] != '/') {
++                end--;
++            }
++            prefix_len = end;
++        }
++    }
++    char *resolved = (char *) calloc(prefix_len + strlen(uri) + 1, sizeof(char));
++    if (!resolved) {
++        printf("Memory allocation failure (resolved uri)\n");
++        exit(1);
++    }
++    memcpy(resolved, master_url, prefix_len);
++    strcat(resolved, uri);
++    return resolved;
++}
++
++static void add_generic_media_uri(strbuf_t *out, const char *uri, const char *master_url, const char *local_prefix,
++                                  char ***table, int *count) {
++    char local_name[32];
++    *table = (char **) realloc(*table, (*count + 1) * sizeof(char *));
++    if (!*table) {
++        printf("Memory allocation failure (uri table)\n");
++        exit(1);
++    }
++    (*table)[*count] = resolve_hls_uri(uri, master_url);
++    snprintf(local_name, sizeof(local_name), GENERIC_HLS_LOCAL_PATH "%d.m3u8", *count);
++    strbuf_append(out, local_prefix, strlen(local_prefix));
++    strbuf_append(out, local_name, strlen(local_name));
++    (*count)++;
++}
++
++/* local patch: variant metadata parsed from an #EXT-X-STREAM-INF line for single-variant HLS selection */
++typedef struct {
++    long bandwidth;
++    int width;
++    int height;
++    int short_side;
++    int codec_rank;   /* 3=H.264(avc1/avc3), 2=HEVC/unknown, 1=VP9/VP8, 0=AV1(av01) */
++    bool is_hdr;
++    bool within_cap;
++} hls_variant_t;
++
++static long get_hls_max_bps(void) {
++    const char *env = getenv("UXPLAY_HLS_KBPS");
++    if (!env) {
++        return 0;
++    }
++    long kbps = strtol(env, NULL, 10);
++    return kbps > 0 ? kbps * 1000L : 0;
++}
++
++static bool hls_codecs_is_hdr(const char *codecs, const char *video_range) {
++    if (video_range && (strstr(video_range, "PQ") || strstr(video_range, "HLG"))) {
++        return true;
++    }
++    if (!codecs) {
++        return false;
++    }
++    if (strstr(codecs, "dvh1") || strstr(codecs, "dvhe") ||
++        strstr(codecs, "vp09.02") || strstr(codecs, "vp09.03") ||
++        strstr(codecs, "hvc1.2.") || strstr(codecs, "hev1.2.")) {
++        return true;
++    }
++    const char *av1 = strstr(codecs, "av01.");
++    if (av1) {
++        const char *comma = strchr(av1, ',');
++        const char *d1 = strchr(av1, '.');
++        const char *d2 = d1 ? strchr(d1 + 1, '.') : NULL;
++        const char *d3 = d2 ? strchr(d2 + 1, '.') : NULL;
++        if (d3 && (!comma || d3 < comma) &&
++            (!strncmp(d3 + 1, "10", 2) || !strncmp(d3 + 1, "12", 2))) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static int hls_codecs_rank(const char *codecs) {
++    if (!codecs || !*codecs) {
++        return 2;
++    }
++    if (strstr(codecs, "avc1") || strstr(codecs, "avc3")) {
++        return 3;
++    }
++    if (strstr(codecs, "hvc1") || strstr(codecs, "hev1")) {
++        return 2;
++    }
++    if (strstr(codecs, "vp09") || strstr(codecs, "vp08")) {
++        return 1;
++    }
++    if (strstr(codecs, "av01")) {
++        return 0;
++    }
++    return 2;
++}
++
++static hls_variant_t parse_hls_variant(const char *line, long max_bps) {
++    hls_variant_t v = { 0, 0, 0, 0, 2, false, true };
++    char *bw = hls_attribute(line, "BANDWIDTH=");
++    if (!bw) {
++        bw = hls_attribute(line, "AVERAGE-BANDWIDTH=");
++    }
++    if (bw) {
++        v.bandwidth = strtol(bw, NULL, 10);
++        free(bw);
++    }
++    char *res = hls_attribute(line, "RESOLUTION=");
++    if (res) {
++        sscanf(res, "%dx%d", &v.width, &v.height);
++        v.short_side = (v.width > 0 && v.height > 0) ? (v.width < v.height ? v.width : v.height) : v.height;
++        free(res);
++    }
++    char *codecs = hls_attribute(line, "CODECS=");
++    char *vrange = hls_attribute(line, "VIDEO-RANGE=");
++    v.codec_rank = hls_codecs_rank(codecs);
++    v.is_hdr = hls_codecs_is_hdr(codecs, vrange);
++    free(codecs);
++    free(vrange);
++    v.within_cap = (max_bps <= 0 || v.bandwidth <= max_bps);
++    return v;
++}
++
++/* true if candidate variant is preferred over current best:
++   1. SDR over HDR (avoids 10-bit software conversion overhead and washed-out colors on SDR displays)
++   2. non-AV1 over AV1 (software libaom av1dec lags on 1080p60+/1440p/4K)
++   3. within UXPLAY_HLS_KBPS cap over exceeding it
++   4. HD (>= 720p short side) over SD (< 720p)
++   5. higher codec rank (H.264 > HEVC > VP9 > AV1)
++   6. highest bandwidth within cap (or lowest bandwidth if all exceed cap) */
++static bool hls_variant_better(const hls_variant_t *cand, const hls_variant_t *best) {
++    if (cand->is_hdr != best->is_hdr) {
++        return !cand->is_hdr;
++    }
++    bool cand_non_av1 = (cand->codec_rank > 0);
++    bool best_non_av1 = (best->codec_rank > 0);
++    if (cand_non_av1 != best_non_av1) {
++        return cand_non_av1;
++    }
++    if (cand->within_cap != best->within_cap) {
++        return cand->within_cap;
++    }
++    bool cand_hd = (cand->short_side >= 720);
++    bool best_hd = (best->short_side >= 720);
++    if (cand_hd != best_hd) {
++        return cand_hd;
++    }
++    if (cand->codec_rank != best->codec_rank) {
++        return cand->codec_rank > best->codec_rank;
++    }
++    if (cand->within_cap) {
++        if (cand->bandwidth != best->bandwidth) {
++            return cand->bandwidth > best->bandwidth;
++        }
++        return cand->short_side > best->short_side;
++    }
++    return cand->bandwidth < best->bandwidth;
++}
++
++/* local patch: filter a YouTube HLS master playlist down to a single best variant and its AUDIO group.
++   Keeping multiple variants lets GStreamer hlsdemux2 pick slow AV1/10-bit HDR variants or switch codecs/
++   resolutions mid-stream, which causes video corruption, artifacts and stuttering on some YouTube videos.
++   Takes ownership of master_playlist and returns the filtered playlist (must be freed). */
++char *filter_yt_master_playlist(char *master_playlist, char *summary, size_t summary_len) {
++    if (summary && summary_len > 0) {
++        summary[0] = '\0';
++    }
++    char *copy = strdup(master_playlist);
++    if (!copy) {
++        printf("Memory allocation failure (yt master playlist)\n");
++        exit(1);
++    }
++    int max_lines = 1;
++    for (const char *ptr = copy; (ptr = strchr(ptr, '\n')); ptr++) {
++        max_lines++;
++    }
++    char **lines = (char **) calloc(max_lines, sizeof(char *));
++    if (!lines) {
++        printf("Memory allocation failure (yt master playlist)\n");
++        exit(1);
++    }
++    int num_lines = 0;
++    char *save = NULL;
++    for (char *line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
++        char *cr = strchr(line, '\r');
++        if (cr) {
++            *cr = '\0';
++        }
++        lines[num_lines++] = line;
++    }
++
++    const char stream_inf[] = "#EXT-X-STREAM-INF:";
++    const char media[] = "#EXT-X-MEDIA:";
++    const char iframe_inf[] = "#EXT-X-I-FRAME-STREAM-INF:";
++
++    long max_bps = get_hls_max_bps();
++    int best_variant = -1;
++    int total_variants = 0;
++    hls_variant_t best_info = { 0 };
++    for (int i = 0; i < num_lines; i++) {
++        if (strncmp(lines[i], stream_inf, strlen(stream_inf))) {
++            continue;
++        }
++        int j = i + 1;
++        while (j < num_lines && (lines[j][0] == '#' || lines[j][0] == '\0')) {
++            j++;
++        }
++        if (j >= num_lines) {
++            continue;
++        }
++        total_variants++;
++        hls_variant_t cand = parse_hls_variant(lines[i], max_bps);
++        if (best_variant < 0 || hls_variant_better(&cand, &best_info)) {
++            best_variant = i;
++            best_info = cand;
++        }
++    }
++
++    if (best_variant < 0) {
++        free(lines);
++        free(copy);
++        return master_playlist;
++    }
++
++    char *audio_group = hls_attribute(lines[best_variant], "AUDIO=");
++    char *sub_group = hls_attribute(lines[best_variant], "SUBTITLES=");
++
++    if (summary && summary_len > 0) {
++        char *res = hls_attribute(lines[best_variant], "RESOLUTION=");
++        char *codecs = hls_attribute(lines[best_variant], "CODECS=");
++        char *fps = hls_attribute(lines[best_variant], "FRAME-RATE=");
++        char *vrange = hls_attribute(lines[best_variant], "VIDEO-RANGE=");
++        snprintf(summary, summary_len, "%s %sfps %s %s %ld kbps (from %d variants)",
++                 res ? res : "?", fps ? fps : "?", codecs ? codecs : "?",
++                 vrange ? vrange : (best_info.is_hdr ? "HDR" : "SDR"),
++                 best_info.bandwidth / 1000L, total_variants);
++        free(res);
++        free(codecs);
++        free(fps);
++        free(vrange);
++    }
++
++    strbuf_t out = { NULL, 0, 0 };
++    for (int i = 0; i < num_lines; i++) {
++        const char *line = lines[i];
++        if (!strncmp(line, stream_inf, strlen(stream_inf))) {
++            int j = i + 1;
++            while (j < num_lines && (lines[j][0] == '#' || lines[j][0] == '\0')) {
++                j++;
++            }
++            if (i == best_variant && j < num_lines) {
++                strbuf_append(&out, line, strlen(line));
++                strbuf_append(&out, "\n", 1);
++                strbuf_append(&out, lines[j], strlen(lines[j]));
++                strbuf_append(&out, "\n", 1);
++            }
++            i = j;
++        } else if (!strncmp(line, iframe_inf, strlen(iframe_inf))) {
++            continue;
++        } else if (!strncmp(line, media, strlen(media))) {
++            bool is_audio = (strstr(line, "TYPE=AUDIO") != NULL);
++            bool is_sub = (strstr(line, "TYPE=SUBTITLES") != NULL);
++            char *group = hls_attribute(line, "GROUP-ID=");
++            bool keep = true;
++            if (is_audio) {
++                keep = (audio_group && group && !strcmp(group, audio_group));
++            } else if (is_sub) {
++                keep = (sub_group && group && !strcmp(group, sub_group));
++            }
++            free(group);
++            if (keep) {
++                strbuf_append(&out, line, strlen(line));
++                strbuf_append(&out, "\n", 1);
++            }
++        } else if (line[0] == '#') {
++            strbuf_append(&out, line, strlen(line));
++            strbuf_append(&out, "\n", 1);
++        }
++    }
++
++    free(audio_group);
++    free(sub_group);
++    free(lines);
++    free(copy);
++    if (!out.str) {
++        return master_playlist;
++    }
++    free(master_playlist);
++    return out.str;
++}
++
++char *adapt_generic_master_playlist(const char *master_playlist, const char *master_url, const char *local_prefix,
++                                    char ***uri_table, int *num_uri) {
++    /* split into lines, dropping "\r" */
++    char *copy = strdup(master_playlist);
++    if (!copy) {
++        printf("Memory allocation failure (generic master playlist)\n");
++        exit(1);
++    }
++    int max_lines = 1;
++    for (const char *ptr = copy; (ptr = strchr(ptr, '\n')); ptr++) {
++        max_lines++;
++    }
++    char **lines = (char **) calloc(max_lines, sizeof(char *));
++    if (!lines) {
++        printf("Memory allocation failure (generic master playlist)\n");
++        exit(1);
++    }
++    int num_lines = 0;
++    char *save = NULL;
++    for (char *line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
++        char *cr = strchr(line, '\r');
++        if (cr) {
++            *cr = '\0';
++        }
++        lines[num_lines++] = line;
++    }
++
++    const char stream_inf[] = "#EXT-X-STREAM-INF:";
++    const char media[] = "#EXT-X-MEDIA:";
++    const char iframe_inf[] = "#EXT-X-I-FRAME-STREAM-INF:";
++
++    /* best variant respecting UXPLAY_HLS_KBPS, SDR, and codec preference */
++    long max_bps = get_hls_max_bps();
++    int best_variant = -1;
++    hls_variant_t best_info = { 0 };
++    for (int i = 0; i < num_lines; i++) {
++        if (strncmp(lines[i], stream_inf, strlen(stream_inf))) {
++            continue;
++        }
++        int j = i + 1;
++        while (j < num_lines && (lines[j][0] == '#' || lines[j][0] == '\0')) {
++            j++;
++        }
++        if (j >= num_lines) {
++            continue;
++        }
++        hls_variant_t cand = parse_hls_variant(lines[i], max_bps);
++        if (best_variant < 0 || hls_variant_better(&cand, &best_info)) {
++            best_variant = i;
++            best_info = cand;
++        }
++    }
++    char *audio_group = (best_variant >= 0) ? hls_attribute(lines[best_variant], "AUDIO=") : NULL;
++
++    strbuf_t out = { NULL, 0, 0 };
++    char **table = NULL;
++    int count = 0;
++    for (int i = 0; i < num_lines; i++) {
++        const char *line = lines[i];
++        if (!strncmp(line, stream_inf, strlen(stream_inf))) {
++            /* the variant's URI is the next line that is not a tag/comment */
++            int j = i + 1;
++            while (j < num_lines && (lines[j][0] == '#' || lines[j][0] == '\0')) {
++                j++;
++            }
++            if (i == best_variant) {
++                strbuf_append(&out, line, strlen(line));
++                strbuf_append(&out, "\n", 1);
++                add_generic_media_uri(&out, lines[j], master_url, local_prefix, &table, &count);
++                strbuf_append(&out, "\n", 1);
++            }
++            i = j;
++        } else if (!strncmp(line, iframe_inf, strlen(iframe_inf))) {
++            continue;
++        } else if (!strncmp(line, media, strlen(media))) {
++            char *group = hls_attribute(line, "GROUP-ID=");
++            bool keep = !(group && audio_group && strstr(line, "TYPE=AUDIO") && strcmp(group, audio_group));
++            free(group);
++            if (!keep) {
++                continue;
++            }
++            const char *uri = strstr(line, "URI=\"");
++            const char *uri_end = uri ? strchr(uri + strlen("URI=\""), '"') : NULL;
++            if (uri_end) {
++                char *value = hls_attribute(line, "URI=");
++                strbuf_append(&out, line, uri + strlen("URI=\"") - line);
++                add_generic_media_uri(&out, value, master_url, local_prefix, &table, &count);
++                strbuf_append(&out, uri_end, strlen(uri_end));
++                free(value);
++            } else {
++                strbuf_append(&out, line, strlen(line));
++            }
++            strbuf_append(&out, "\n", 1);
++        } else if (line[0] == '#') {
++            strbuf_append(&out, line, strlen(line));
++            strbuf_append(&out, "\n", 1);
++        }
++    }
++
++    free(audio_group);
++    free(lines);
++    free(copy);
++    if (!out.str) {
++        strbuf_append(&out, "", 0);
++    }
++    *uri_table = table;
++    *num_uri = count;
++    return out.str;
++}
++
+ /* Adjust uri prefixes in the Master Playlist, for sending to the Media Player */
+ char *adjust_master_playlist (char *fcup_response_data, int fcup_response_datalen,
+                               const char *uri_prefix, char *uri_local_prefix) {
+diff --git a/lib/airplay_video.h b/lib/airplay_video.h
+index 95ad87c..d1cb47b 100644
+--- a/lib/airplay_video.h
++++ b/lib/airplay_video.h
+@@ -78,6 +78,9 @@ char *process_media_data(void *media_data_store, const char *url, const char *da
+ char *adjust_master_playlist (char *fcup_response_data, int fcup_response_datalen,
+                               const char *uri_prefix, char *uri_local_prefix);
+ char *adjust_yt_condensed_playlist(const char *media_playlist);
++char *adapt_generic_master_playlist(const char *master_playlist, const char *master_url, const char *local_prefix,
++                                    char ***uri_table, int *num_uri);
++char *filter_yt_master_playlist(char *master_playlist, char *summary, size_t summary_len);
+ 
+ //called by the POST /play handler
+ bool request_media_data(void *media_data_store, const char *primary_url, const char * session_id);
+diff --git a/lib/http_handlers.h b/lib/http_handlers.h
+index 7984be8..40b43da 100644
+--- a/lib/http_handlers.h
++++ b/lib/http_handlers.h
+@@ -179,7 +179,11 @@ http_handler_set_property(raop_conn_t *conn,
+     */
+ 
+     airplay_video_t *airplay_video = (airplay_video_t *) hls_get_current_video(raop);
+-    assert(airplay_video);
++    if (!airplay_video) {
++        /* local patch: the client may still send requests for a video that has already ended; don't abort */
++        http_response_init(response, "HTTP/1.1", 400, "Bad Request");
++        return;
++    }
+     if (!strcmp(property, "selectedMediaArray")) {
+         /* verify that this request contains a binary plist*/
+         char *header_str = NULL;
+@@ -468,7 +472,11 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+ 
+     raop_t *raop = conn->raop;
+     airplay_video_t *airplay_video = (airplay_video_t *) hls_get_current_video(raop);
+-    assert(airplay_video);
++    if (!airplay_video) {
++        /* local patch: the client may still send requests for a video that has already ended; don't abort */
++        http_response_init(response, "HTTP/1.1", 400, "Bad Request");
++        return;
++    }
+     bool data_is_plist = false;
+     plist_t req_root_node = NULL;
+     uint64_t uint_val = 0;
+@@ -661,10 +669,24 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+             char ** uri_list = NULL;
+             int num_uri = 0;
+             char *uri_local_prefix = get_uri_local_prefix(airplay_video);
+-            playlist = select_master_playlist_language(airplay_video, playlist);
+-            playlist_len = strlen(playlist);
+-            create_media_uri_table(uri_prefix, playlist, playlist_len, &uri_list, &num_uri);	
+-            char *new_master = adjust_master_playlist (playlist, playlist_len,  uri_prefix, uri_local_prefix);
++            char *new_master = NULL;
++            if (!strstr(playlist, uri_prefix)) {
++                /* local patch: not a YouTube-style master playlist (its URIs don't carry the master's prefix,
++                   e.g. Kinopoisk's root-relative URIs): YouTube processing would abort on it */
++                new_master = adapt_generic_master_playlist(playlist, fcup_response_url, uri_local_prefix,
++                                                           &uri_list, &num_uri);
++                logger_log(raop->logger, LOGGER_INFO, "generic HLS master playlist: %d media playlists", num_uri);
++            } else {
++                char variant_summary[256] = { 0 };
++                playlist = select_master_playlist_language(airplay_video, playlist);
++                playlist = filter_yt_master_playlist(playlist, variant_summary, sizeof(variant_summary));
++                if (variant_summary[0]) {
++                    logger_log(raop->logger, LOGGER_INFO, "YouTube HLS variant: %s", variant_summary);
++                }
++                playlist_len = strlen(playlist);
++                create_media_uri_table(uri_prefix, playlist, playlist_len, &uri_list, &num_uri);
++                new_master = adjust_master_playlist (playlist, playlist_len,  uri_prefix, uri_local_prefix);
++            }
+             free(playlist);
+             store_master_playlist(airplay_video, new_master);
+             create_media_data_store(airplay_video, uri_list, num_uri);
+@@ -889,8 +911,22 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+ 
+     /* we only support HLS if the playback location is terminated by "/master.m3u8" */
+     const char *uri_suffix = strstr(playback_location, "/master.m3u8");
+-    if (!uri_suffix) { 
+-        logger_log(raop->logger, LOGGER_ERR, "Content-Location has unsupported form:\n%s\n", playback_location);	    
++    if (!uri_suffix && (!strncmp(playback_location, "http://", strlen("http://")) ||
++                        !strncmp(playback_location, "https://", strlen("https://")))) {
++        /* local patch: a direct media URL (e.g. a video file from a web browser, clientProcName
++           com.apple.WebKit.GPU): there are no playlists for the client to fetch (FCUP), so the
++           media player fetches the URL itself */
++        logger_log(raop->logger, LOGGER_INFO, "direct (non-HLS) media URL: the media player will fetch it");
++        set_playback_location(airplay_video, playback_location, strlen(playback_location));
++        raop->callbacks.on_video_play(raop->callbacks.cls, get_playback_location(airplay_video),
++                                      get_start_position_seconds(airplay_video));
++        plist_mem_free(playback_location);
++        if (req_root_node) {
++            plist_free(req_root_node);
++        }
++        return;
++    } else if (!uri_suffix) {
++        logger_log(raop->logger, LOGGER_ERR, "Content-Location has unsupported form:\n%s\n", playback_location);
+         goto play_error;
+     } else {
+         size_t len = strlen(get_uri_local_prefix(airplay_video)) + strlen(uri_suffix);
+@@ -966,8 +1002,14 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
+         return;
+     }
+     airplay_video_t *airplay_video = (airplay_video_t *) hls_get_current_video(raop);
+-    assert(airplay_video);
+-    if (!strcmp(url, "/master.m3u8")){
++    if (!airplay_video) {
++        /* local patch: the media player may still request playlists of a video that has already ended */
++        http_response_init(response, "HTTP/1.1", 404, "Not Found");
++        return;
++    }
++    /* local patch: the local master URL keeps the query of the client's master URL (e.g. Kinopoisk) */
++    if (!strncmp(url, "/master.m3u8", strlen("/master.m3u8")) &&
++        (url[strlen("/master.m3u8")] == '\0' || url[strlen("/master.m3u8")] == '?')) {
+         char * master_playlist  = get_master_playlist(airplay_video);
+         if (master_playlist) {
+             size_t len = strlen(master_playlist);
+diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
+index 6f4a5ff..8d29d55 100644
+--- a/renderers/video_renderer.c
++++ b/renderers/video_renderer.c
+@@ -28,6 +28,7 @@
+ #define SECOND_IN_MICROSECS 1000000
+ #ifdef X_DISPLAY_FIX
+ #include <gst/video/navigation.h>
++#include <gst/video/videooverlay.h>
+ #include "x_display_fix.h"
+ static bool fullscreen = false;
+ static bool alt_keypress = false;
+@@ -58,6 +59,43 @@ static int type_265 = 0;
+ static int type_hls = 0;
+ static int type_jpeg = 0;
+ 
++/* local patch: videocrop elements in the pipeline (e.g. -vc "videoconvert ! videocrop") crop the sides of
++   landscape frames down to 16:9; portrait frames pass uncropped. The -vc string is inserted into the launch
++   string twice, so elements are found by factory, not by name; the second one sees 16:9 frames and crops 0.
++   (aspectratiocrop can't be used: changing its aspect-ratio recomputes the crop against the previous caps) */
++static GstPadProbeReturn landscape_crop_probe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
++    GstEvent *event = GST_PAD_PROBE_INFO_EVENT(info);
++    if (GST_EVENT_TYPE(event) != GST_EVENT_CAPS) {
++        return GST_PAD_PROBE_OK;
++    }
++    GstCaps *caps = NULL;
++    gst_event_parse_caps(event, &caps);
++    GstStructure *s = gst_caps_get_structure(caps, 0);
++    gint w = 0, h = 0;
++    if (gst_structure_get_int(s, "width", &w) && gst_structure_get_int(s, "height", &h)) {
++        /* target width/height of landscape frames: $UXPLAY_LANDSCAPE_ASPECT (e.g. 1.97), default 16:9;
++           "0" or "off" disables cropping; a wider target crops less and leaves thin bars on 16:9 screens */
++        double aspect = 16.0 / 9.0;
++        bool disabled = false;
++        const char *aspect_env = getenv("UXPLAY_LANDSCAPE_ASPECT");
++        if (aspect_env && *aspect_env) {
++            if (!strcmp(aspect_env, "0") || !g_ascii_strcasecmp(aspect_env, "off")) {
++                disabled = true;
++            } else if (g_ascii_strtod(aspect_env, NULL) >= 1.0) {
++                aspect = g_ascii_strtod(aspect_env, NULL);
++            }
++        }
++        gint extra = (!disabled && w > h) ? w - (gint) (h * aspect) : 0;
++        if (extra < 0) {
++            extra = 0;
++        }
++        gint left = (extra / 2) & ~1;
++        g_object_set(G_OBJECT(user_data), "left", left, "right", extra - left, NULL);
++        logger_log(logger, LOGGER_INFO, "landscape_crop: %dx%d -> crop %d px", w, h, extra);
++    }
++    return GST_PAD_PROBE_OK;
++}
++
+ typedef enum {
+   //GST_PLAY_FLAG_VIDEO         = (1 << 0),
+   //GST_PLAY_FLAG_AUDIO         = (1 << 1),
+@@ -90,9 +128,283 @@ struct video_renderer_s {
+     bool use_x11;
+     const char * server_name;
+     X11_Window_t * gst_window;
++    /* local patch: our own fullscreen window for the videosink (see own_window_sync_handler) */
++    Display *own_display;
++    Window own_window;
+ #endif
+ };
+ 
++#ifdef X_DISPLAY_FIX
++/* local patch: in fullscreen mode, give an X11 videosink a window created by us (already fullscreen on the
++   primary monitor) instead of letting it create its own.  Runs in the streaming thread; own_display is a
++   separate X connection used only here and in video_renderer_destroy_instance() */
++static bool is_x11_videosink(GstElement *element) {
++    GstElementFactory *factory = gst_element_get_factory(element);
++    const char *factory_name = factory ? GST_OBJECT_NAME(factory) : "";
++    return !strcmp(factory_name, "xvimagesink") || !strcmp(factory_name, "ximagesink");
++}
++
++/* true if element is an X11 videosink, or a bin (playbin3's playsink, autovideosink) that contains one */
++static bool contains_x11_videosink(GstElement *element) {
++    if (is_x11_videosink(element)) {
++        return true;
++    }
++    if (!GST_IS_BIN(element)) {
++        return false;
++    }
++    bool found = false;
++    GstIterator *it = gst_bin_iterate_recurse(GST_BIN(element));
++    GValue item = G_VALUE_INIT;
++    while (!found && gst_iterator_next(it, &item) == GST_ITERATOR_OK) {
++        found = is_x11_videosink(GST_ELEMENT(g_value_get_object(&item)));
++        g_value_reset(&item);
++    }
++    g_value_unset(&item);
++    gst_iterator_free(it);
++    return found;
++}
++
++static GstBusSyncReply own_window_sync_handler(GstBus *bus, GstMessage *message, gpointer user_data) {
++    (void) bus;
++    if (!gst_is_video_overlay_prepare_window_handle_message(message)) {
++        return GST_BUS_PASS;
++    }
++    video_renderer_t *video_renderer = (video_renderer_t *) user_data;
++    /* in mirror mode the message comes from the videosink itself; playbin3 (HLS) re-posts it from playsink,
++       which forwards the window handle to its videosink */
++    GstElement *sink = GST_ELEMENT(GST_MESSAGE_SRC(message));
++    if (!GST_IS_VIDEO_OVERLAY(sink) || !contains_x11_videosink(sink)) {
++        return GST_BUS_PASS;
++    }
++    if (!video_renderer->own_window) {
++        video_renderer->own_display = XOpenDisplay(NULL);
++        if (!video_renderer->own_display) {
++            return GST_BUS_PASS;
++        }
++        video_renderer->own_window = create_fullscreen_window(video_renderer->own_display,
++                                                              video_renderer->server_name);
++    }
++    gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(sink), (guintptr) video_renderer->own_window);
++    gst_message_unref(message);
++    return GST_BUS_DROP;
++}
++#endif
++
++/* local patch: YouTube HLS MPEG-TS segments pad the end of each segment to CC=15 with 0-payload
++   stuffing packets that erroneously set adaptation_field_control=3 (adaptation+payload) with
++   adaptation_field_length=183 (0 payload bytes). GStreamer's tsdemux ignores those packets without
++   advancing its continuity counter, then sees CC=0 at the start of the next segment and fires
++   "CONTINUITY: Mismatch", flushing/corrupting the segment's IDR keyframe every ~5 seconds.
++   This sink-pad probe on tsdemux converts 0-payload afc=3 stuffing packets to null packets (PID 0x1fff)
++   and re-sequences continuity counters continuously per PID across segment boundaries. */
++typedef struct {
++    gint8 next_cc[8192];
++    guint8 carry[188];
++    gsize carry_len;
++    gboolean synced;
++} ts_cc_fix_t;
++
++static void ts_cc_fix_reset(ts_cc_fix_t *st) {
++    memset(st->next_cc, -1, sizeof(st->next_cc));
++    st->carry_len = 0;
++    st->synced = FALSE;
++}
++
++static void ts_cc_fix_packet(ts_cc_fix_t *st, guint8 *p) {
++    if (p[0] != 0x47) {
++        return;
++    }
++    guint16 pid = ((guint16) (p[1] & 0x1f) << 8) | p[2];
++    if (pid == 0x1fff) {
++        return;
++    }
++    guint8 afc = (p[3] >> 4) & 0x03;
++    if (afc == 3 && p[4] >= 183) {
++        if (p[4] == 183 && p[5] == 0) {
++            /* pure 0-payload stuffing packet -> MPEG-TS null packet */
++            p[1] = 0x1f;
++            p[2] = 0xff;
++            p[3] = 0x10;
++            return;
++        }
++        /* adaptation-only (preserve flags/PCR if any) */
++        afc = 2;
++        p[3] = (p[3] & 0xcf) | 0x20;
++    }
++    if (afc & 1) {
++        if (st->next_cc[pid] < 0) {
++            st->next_cc[pid] = (gint8) (p[3] & 0x0f);
++        }
++        p[3] = (p[3] & 0xf0) | ((guint8) st->next_cc[pid] & 0x0f);
++        st->next_cc[pid] = (gint8) ((st->next_cc[pid] + 1) & 0x0f);
++    } else if (afc == 2 && st->next_cc[pid] >= 0) {
++        p[3] = (p[3] & 0xf0) | ((guint8) ((st->next_cc[pid] - 1) & 0x0f));
++    }
++}
++
++static GstPadProbeReturn tsdemux_cc_fix_probe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
++    (void) pad;
++    ts_cc_fix_t *st = (ts_cc_fix_t *) user_data;
++    if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM) {
++        GstEvent *ev = GST_PAD_PROBE_INFO_EVENT(info);
++        if (GST_EVENT_TYPE(ev) == GST_EVENT_FLUSH_STOP) {
++            ts_cc_fix_reset(st);
++        } else if (GST_EVENT_TYPE(ev) == GST_EVENT_EOS) {
++            st->carry_len = 0;
++        }
++        return GST_PAD_PROBE_OK;
++    }
++
++    GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
++    if (!buf) {
++        return GST_PAD_PROBE_OK;
++    }
++    gsize in_size = gst_buffer_get_size(buf);
++    if (in_size == 0) {
++        return GST_PAD_PROBE_OK;
++    }
++
++    /* fast path: no carry-over and buffer is already a multiple of 188 bytes */
++    if (st->carry_len == 0 && (in_size % 188) == 0) {
++        GstBuffer *wbuf = gst_buffer_make_writable(buf);
++        GstMapInfo map;
++        if (gst_buffer_map(wbuf, &map, GST_MAP_READWRITE)) {
++            if (map.data[0] == 0x47 && (map.size == 188 || map.data[188] == 0x47)) {
++                st->synced = TRUE;
++                for (gsize off = 0; off < map.size; off += 188) {
++                    if (map.data[off] != 0x47) {
++                        st->synced = FALSE;
++                        break;
++                    }
++                    ts_cc_fix_packet(st, map.data + off);
++                }
++            }
++            gst_buffer_unmap(wbuf, &map);
++        }
++        GST_PAD_PROBE_INFO_DATA(info) = wbuf;
++        return GST_PAD_PROBE_OK;
++    }
++
++    /* general path: HTTP/hlsdemux2 buffers may split 188-byte TS packets across boundaries */
++    GstMapInfo in_map;
++    if (!gst_buffer_map(buf, &in_map, GST_MAP_READ)) {
++        return GST_PAD_PROBE_OK;
++    }
++    gsize total = st->carry_len + in_map.size;
++    guint8 b0 = (st->carry_len > 0) ? st->carry[0] : in_map.data[0];
++
++    if (total < 188) {
++        if (b0 == 0x47) {
++            memcpy(st->carry + st->carry_len, in_map.data, in_map.size);
++            st->carry_len = total;
++            gst_buffer_unmap(buf, &in_map);
++            return GST_PAD_PROBE_DROP;
++        }
++        gst_buffer_unmap(buf, &in_map);
++        return GST_PAD_PROBE_OK;
++    }
++
++    if (!st->synced) {
++        guint8 b188 = (total >= 376)
++            ? ((188 < st->carry_len) ? st->carry[188] : in_map.data[188 - st->carry_len])
++            : 0x47;
++        if (b0 != 0x47 || b188 != 0x47) {
++            /* not 188-byte synced MPEG-TS; pass through untouched without losing carry */
++            if (st->carry_len == 0) {
++                gst_buffer_unmap(buf, &in_map);
++                return GST_PAD_PROBE_OK;
++            }
++            GstBuffer *pass = gst_buffer_new_allocate(NULL, total, NULL);
++            gst_buffer_copy_into(pass, buf, GST_BUFFER_COPY_METADATA, 0, -1);
++            GstMapInfo pmap;
++            if (gst_buffer_map(pass, &pmap, GST_MAP_WRITE)) {
++                memcpy(pmap.data, st->carry, st->carry_len);
++                memcpy(pmap.data + st->carry_len, in_map.data, in_map.size);
++                gst_buffer_unmap(pass, &pmap);
++            }
++            st->carry_len = 0;
++            gst_buffer_unmap(buf, &in_map);
++            gst_buffer_unref(buf);
++            GST_PAD_PROBE_INFO_DATA(info) = pass;
++            return GST_PAD_PROBE_OK;
++        }
++        st->synced = TRUE;
++    }
++
++    gsize full_bytes = (total / 188) * 188;
++    gsize rem_bytes = total - full_bytes;
++    GstBuffer *out_buf = gst_buffer_new_allocate(NULL, full_bytes, NULL);
++    gst_buffer_copy_into(out_buf, buf, GST_BUFFER_COPY_METADATA, 0, -1);
++    GstMapInfo out_map;
++    if (gst_buffer_map(out_buf, &out_map, GST_MAP_WRITE)) {
++        if (st->carry_len > 0) {
++            memcpy(out_map.data, st->carry, st->carry_len);
++        }
++        gsize from_in = full_bytes - st->carry_len;
++        memcpy(out_map.data + st->carry_len, in_map.data, from_in);
++        if (rem_bytes > 0) {
++            memcpy(st->carry, in_map.data + from_in, rem_bytes);
++        }
++        st->carry_len = rem_bytes;
++
++        for (gsize off = 0; off < full_bytes; off += 188) {
++            if (out_map.data[off] != 0x47) {
++                st->synced = FALSE;
++                break;
++            }
++            ts_cc_fix_packet(st, out_map.data + off);
++        }
++        gst_buffer_unmap(out_buf, &out_map);
++    }
++    gst_buffer_unmap(buf, &in_map);
++    gst_buffer_unref(buf);
++    GST_PAD_PROBE_INFO_DATA(info) = out_buf;
++    return GST_PAD_PROBE_OK;
++}
++
++static void hls_deep_element_added_cb(GstBin *bin, GstBin *sub_bin, GstElement *element, gpointer user_data) {
++    (void) bin;
++    (void) sub_bin;
++    (void) user_data;
++    GstElementFactory *factory = gst_element_get_factory(element);
++    if (!factory) {
++        return;
++    }
++    const gchar *fname = GST_OBJECT_NAME(factory);
++    const gchar *klass = gst_element_factory_get_metadata(factory, GST_ELEMENT_METADATA_KLASS);
++    if (!klass) {
++        klass = "";
++    }
++    if (!strcmp(fname, "tsdemux") && !g_object_get_data(G_OBJECT(element), "uxplay-ts-cc-fix")) {
++        GstPad *sink_pad = gst_element_get_static_pad(element, "sink");
++        if (sink_pad) {
++            ts_cc_fix_t *st = g_new0(ts_cc_fix_t, 1);
++            ts_cc_fix_reset(st);
++            gst_pad_add_probe(sink_pad,
++                              GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
++                              tsdemux_cc_fix_probe, st, g_free);
++            gst_object_unref(sink_pad);
++            g_object_set_data(G_OBJECT(element), "uxplay-ts-cc-fix", GINT_TO_POINTER(1));
++            logger_log(logger, LOGGER_INFO, "HLS tsdemux continuity fix attached");
++        }
++    } else if (strstr(klass, "Decoder") && strstr(klass, "Video")) {
++        GObjectClass *oclass = G_OBJECT_GET_CLASS(element);
++        if (g_object_class_find_property(oclass, "output-corrupt")) {
++            g_object_set(element, "output-corrupt", FALSE, NULL);
++        }
++        if (g_object_class_find_property(oclass, "discard-corrupted-frames")) {
++            g_object_set(element, "discard-corrupted-frames", TRUE, NULL);
++        }
++        if (!strcmp(fname, "vp9dec") && g_object_class_find_property(oclass, "threads")) {
++            guint n_threads = CLAMP((guint) g_get_num_processors(), 1U, 16U);
++            g_object_set(element, "threads", n_threads, NULL);
++        }
++        logger_log(logger, LOGGER_INFO, "HLS video decoder: %s", fname);
++    } else if (strstr(klass, "Sink") && strstr(klass, "Video")) {
++        logger_log(logger, LOGGER_INFO, "HLS video sink: %s", fname);
++    }
++}
++
+ static video_renderer_t *renderer = NULL;
+ static video_renderer_t *renderer_type[NCODECS] = {0};
+ static int n_renderers = NCODECS;
+@@ -341,6 +653,51 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+             flags |= GST_PLAY_FLAG_DOWNLOAD;
+             flags |= GST_PLAY_FLAG_BUFFERING;    // set by default in playbin3, but not in playbin2; is it needed?
+             g_object_set(renderer_type[i]->pipeline, "flags", flags, NULL);
++            /* local patch: a fixed connection speed (kbps) from $UXPLAY_HLS_KBPS stops the adaptive demuxer
++               from underestimating bandwidth (short segments + proxy latency) and picking 144p-240p variants,
++               and from switching variants (resolution changes give green frames with VA-API decoders) */
++            const char *hls_kbps = getenv("UXPLAY_HLS_KBPS");
++            if (hls_kbps && strtoull(hls_kbps, NULL, 10) > 0) {
++                g_object_set(renderer_type[i]->pipeline, "connection-speed", (guint64) strtoull(hls_kbps, NULL, 10), NULL);
++                logger_log(logger, LOGGER_INFO, "HLS connection-speed fixed at %s kbps (UXPLAY_HLS_KBPS)", hls_kbps);
++            }
++            /* local patch: prefer multi-threaded FFmpeg avdec_vp9 over slower libvpx vp9dec only when no
++               hardware VP9 decoder is registered at PRIMARY rank or higher */
++            GstRegistry *reg = gst_registry_get();
++            static const char *hw_vp9_decoders[] = { "vavp9dec", "nvvp9dec", "v4l2slvp9dec", "vaapivp9dec" };
++            bool has_hw_vp9 = false;
++            for (size_t k = 0; k < sizeof(hw_vp9_decoders) / sizeof(hw_vp9_decoders[0]); k++) {
++                GstPluginFeature *hw = gst_registry_lookup_feature(reg, hw_vp9_decoders[k]);
++                if (hw) {
++                    if (gst_plugin_feature_get_rank(hw) >= GST_RANK_PRIMARY) {
++                        has_hw_vp9 = true;
++                    }
++                    gst_object_unref(hw);
++                }
++            }
++            if (!has_hw_vp9) {
++                GstPluginFeature *avdec_vp9 = gst_registry_lookup_feature(reg, "avdec_vp9");
++                GstPluginFeature *vp9dec = gst_registry_lookup_feature(reg, "vp9dec");
++                if (avdec_vp9 && vp9dec &&
++                    gst_plugin_feature_get_rank(avdec_vp9) <= gst_plugin_feature_get_rank(vp9dec)) {
++                    gst_plugin_feature_set_rank(avdec_vp9, gst_plugin_feature_get_rank(vp9dec) + 1);
++                }
++                if (avdec_vp9) {
++                    gst_object_unref(avdec_vp9);
++                }
++                if (vp9dec) {
++                    gst_object_unref(vp9dec);
++                }
++            }
++            /* local patch: enlarge network buffer duration (default 5s) to absorb proxy jitter on HLS */
++            gint64 buf_ms = 5000;
++            const char *buf_env = getenv("UXPLAY_HLS_BUFFER_MS");
++            if (buf_env && strtoll(buf_env, NULL, 10) > 0) {
++                buf_ms = strtoll(buf_env, NULL, 10);
++            }
++            g_object_set(renderer_type[i]->pipeline, "buffer-duration", buf_ms * GST_MSECOND, NULL);
++            g_signal_connect(renderer_type[i]->pipeline, "deep-element-added",
++                             G_CALLBACK(hls_deep_element_added_cb), NULL);
+             //g_object_set (G_OBJECT (renderer_type[i]->pipeline), "uri", uri, NULL);
+         } else {
+             bool jpeg_pipeline = false;
+@@ -427,6 +784,21 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+             renderer_type[i]->appsrc = gst_bin_get_by_name (GST_BIN (renderer_type[i]->pipeline), "video_source");
+             g_assert(renderer_type[i]->appsrc);
+             g_object_set(renderer_type[i]->appsrc, "caps", caps, "stream-type", 0, "is-live", TRUE, "format", GST_FORMAT_TIME, NULL);
++            GstIterator *it = gst_bin_iterate_recurse(GST_BIN(renderer_type[i]->pipeline));
++            GValue item = G_VALUE_INIT;
++            while (gst_iterator_next(it, &item) == GST_ITERATOR_OK) {
++                GstElement *el = GST_ELEMENT(g_value_get_object(&item));
++                GstElementFactory *factory = gst_element_get_factory(el);
++                if (factory && !strcmp(GST_OBJECT_NAME(factory), "videocrop")) {
++                    GstPad *crop_sink = gst_element_get_static_pad(el, "sink");
++                    gst_pad_add_probe(crop_sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, landscape_crop_probe,
++                                      gst_object_ref(el), (GDestroyNotify) gst_object_unref);
++                    gst_object_unref(crop_sink);
++                }
++                g_value_reset(&item);
++            }
++            g_value_unset(&item);
++            gst_iterator_free(it);
+             g_string_free(launch, TRUE);
+             gst_caps_unref(caps);
+             gst_object_unref(clock);
+@@ -464,7 +836,12 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+             }
+         }
+ #endif
+-        renderer_type[i]->bus = gst_element_get_bus(renderer_type[i]->pipeline);	
++        renderer_type[i]->bus = gst_element_get_bus(renderer_type[i]->pipeline);
++#ifdef X_DISPLAY_FIX
++        if (renderer_type[i]->use_x11 && fullscreen) {
++            gst_bus_set_sync_handler(renderer_type[i]->bus, own_window_sync_handler, renderer_type[i], NULL);
++        }
++#endif
+         gst_element_set_state (renderer_type[i]->pipeline, GST_STATE_READY);
+         GstState state;
+         GstStateChangeReturn ret = gst_element_get_state (renderer_type[i]->pipeline, &state, NULL, 100 * GST_MSECOND);
+@@ -544,6 +921,7 @@ bool waiting_for_x11_window() {
+         if (!renderer->gst_window->window) {
+ 	    return true;    /* window still not found */
+         }
++        move_to_primary_monitor(renderer->gst_window);
+     }
+     if (fullscreen) {
+          set_fullscreen(renderer->gst_window, &fullscreen);
+@@ -652,6 +1030,7 @@ uint64_t video_renderer_render_buffer(unsigned char* data, int *data_len, int *n
+             get_x_window(renderer->gst_window, renderer->server_name);
+             if (renderer->gst_window->window) {
+                 logger_log(logger, LOGGER_INFO, "\n*** X11 Windows: Use key F11 or (left Alt)+Enter to toggle full-screen mode\n");
++                move_to_primary_monitor(renderer->gst_window);
+                 if (fullscreen) {
+                     set_fullscreen(renderer->gst_window, &fullscreen);
+                 }
+@@ -678,6 +1057,23 @@ void video_renderer_hls_ready() {
+     }
+ }
+ 
++#ifdef X_DISPLAY_FIX
++/* local patch: close our own fullscreen window (the videosink only closes windows it created itself) */
++static void destroy_own_window(video_renderer_t *video_renderer) {
++    if (video_renderer->own_display) {
++        if (video_renderer->own_window) {
++            if (video_renderer->gst_window && video_renderer->gst_window->window == video_renderer->own_window) {
++                video_renderer->gst_window->window = (Window) NULL;
++            }
++            XDestroyWindow(video_renderer->own_display, video_renderer->own_window);
++        }
++        XCloseDisplay(video_renderer->own_display);
++        video_renderer->own_display = NULL;
++        video_renderer->own_window = 0;
++    }
++}
++#endif
++
+ void video_renderer_stop() {
+     if (renderer) {
+         logger_log(logger, LOGGER_DEBUG,"video_renderer_stop");
+@@ -686,6 +1082,10 @@ void video_renderer_stop() {
+         }
+         gst_element_set_state (renderer->pipeline, GST_STATE_NULL);
+         //gst_element_set_state (renderer->playbin, GST_STATE_NULL);
++#ifdef X_DISPLAY_FIX
++        /* local patch: the stream has stopped, so close the window instead of leaving it on screen */
++        destroy_own_window(renderer);
++#endif
+      }
+ }
+ 
+@@ -745,6 +1145,7 @@ static void video_renderer_destroy_instance(video_renderer_t *renderer) {
+         gst_object_unref(renderer->bus);
+         gst_object_unref(renderer->pipeline);
+ #ifdef X_DISPLAY_FIX
++        destroy_own_window(renderer);
+         if (renderer->gst_window){
+ 	  // free_X11_Display(renderer->gst_window);   without this, a memory leak; with it, a coredump
+             free(renderer->gst_window);
+@@ -891,8 +1292,8 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
+             gst_message_parse_buffering(message, &percent);
+             hls_buffer_empty = TRUE;
+             hls_buffer_full = FALSE;
+-            if (percent > 0) {
+-                hls_buffer_empty = FALSE;
++            if (percent >= 0) {
++                hls_buffer_empty = (percent == 0);
+                 renderer->buffering_level = percent;
+                 logger_log(logger, LOGGER_DEBUG, "Buffering :%d percent done", percent);
+                 if (percent < 100) {
+@@ -903,7 +1304,17 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
+                 }
+             }
+         }
+-	break;      
++	break;
++    case GST_MESSAGE_WARNING: {
++        GError *warn = NULL;
++        gchar *debug = NULL;
++        gst_message_parse_warning(message, &warn, &debug);
++        logger_log(logger, LOGGER_WARNING, "GStreamer warning (video): %s %s",
++                   GST_MESSAGE_SRC_NAME(message), warn ? warn->message : "");
++        g_clear_error(&warn);
++        g_free(debug);
++        break;
++    }      
+     case GST_MESSAGE_ERROR: {
+         GError *err = NULL;
+         gchar *debug = NULL;
+@@ -1041,7 +1452,14 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
+ 
+ int video_renderer_choose_codec (bool video_is_jpeg, bool video_is_h265) {
+     video_renderer_t *renderer_used = NULL;
+-    g_assert(!hls_video);
++    if (hls_video) {
++        /* local patch (was g_assert(!hls_video)): the client may start mirroring ~50 ms after stopping an HLS
++           video, before main_loop has re-initialized the renderer for mirroring.  Fail instead of aborting:
++           the mirror connection is then reset and the client reconnects once the renderer is ready */
++        logger_log(logger, LOGGER_WARNING, "video_renderer_choose_codec: renderer is still set up for HLS video; "
++                   "resetting the mirror connection");
++        return -1;
++    }
+     if (video_is_jpeg) {
+         g_assert(type_jpeg != -1);
+         renderer_used = renderer_type[type_jpeg];
+diff --git a/renderers/x_display_fix.h b/renderers/x_display_fix.h
+index 2e2ddb3..e355811 100644
+--- a/renderers/x_display_fix.h
++++ b/renderers/x_display_fix.h
+@@ -36,13 +36,112 @@ extern "C" {
+ #include <string.h>
+ #include <X11/Xlib.h>
+ #include <X11/Xutil.h>
++#include <X11/Xatom.h>
+ #include <stdio.h>
++#ifdef HAVE_XRANDR
++#include <X11/extensions/Xrandr.h>
++#endif
+ 
+ struct X11_Window_s {
+     Display *display;
+     Window window;
+ } typedef X11_Window_t;
+ 
++/* local patch: move the window onto the monitor marked as primary in the desktop's display settings
++   (looked up each time, since the primary monitor may change), so that it opens - and goes fullscreen - there */
++static void move_to_primary_monitor(X11_Window_t * X11) {
++#ifdef HAVE_XRANDR
++    Window root = XDefaultRootWindow(X11->display);
++    int count = 0;
++    XRRMonitorInfo *monitors = XRRGetMonitors(X11->display, root, True, &count);
++    if (!monitors) {
++        return;
++    }
++    XRRMonitorInfo *primary = NULL;
++    for (int i = 0; i < count; i++) {
++        if (monitors[i].primary) {
++            primary = &monitors[i];
++            break;
++        }
++    }
++    XWindowAttributes attr;
++    if (primary && XGetWindowAttributes(X11->display, X11->window, &attr)) {
++        int x = 0, y = 0;
++        Window child;
++        XTranslateCoordinates(X11->display, X11->window, root, 0, 0, &x, &y, &child);
++        int center_x = x + attr.width / 2;
++        int center_y = y + attr.height / 2;
++        if (center_x < primary->x || center_x >= primary->x + primary->width ||
++            center_y < primary->y || center_y >= primary->y + primary->height) {
++            int new_x = primary->x + (primary->width > attr.width ? (primary->width - attr.width) / 2 : 0);
++            int new_y = primary->y + (primary->height > attr.height ? (primary->height - attr.height) / 2 : 0);
++            XMoveWindow(X11->display, X11->window, new_x, new_y);
++            XSync(X11->display, False);
++        }
++    }
++    XRRFreeMonitors(monitors);
++#else
++    (void) X11;
++#endif
++}
++
++/* local patch: create the video window ourselves, already fullscreen on the primary monitor, for the
++   videosink to draw into (GstVideoOverlay).  The fullscreen state is set before the window is mapped, so
++   it never appears as a normal window first; and the sink doesn't resize a window it didn't create, so
++   the window manager doesn't drop fullscreen when the video size changes (seek, rotation). */
++static Window create_fullscreen_window(Display *display, const char *name) {
++    Window root = XDefaultRootWindow(display);
++    int screen = XDefaultScreen(display);
++    int x = 0, y = 0;
++    int width = XDisplayWidth(display, screen);
++    int height = XDisplayHeight(display, screen);
++#ifdef HAVE_XRANDR
++    int count = 0;
++    XRRMonitorInfo *monitors = XRRGetMonitors(display, root, True, &count);
++    for (int i = 0; monitors && i < count; i++) {
++        if (monitors[i].primary || (i == 0 && count > 0)) {
++            x = monitors[i].x;
++            y = monitors[i].y;
++            width = monitors[i].width;
++            height = monitors[i].height;
++            if (monitors[i].primary) {
++                break;
++            }
++        }
++    }
++    if (monitors) {
++        XRRFreeMonitors(monitors);
++    }
++#endif
++    unsigned long black = XBlackPixel(display, screen);
++    Window window = XCreateSimpleWindow(display, root, x, y, width, height, 0, black, black);
++
++    XStoreName(display, window, name);
++    Atom net_wm_name = XInternAtom(display, "_NET_WM_NAME", False);
++    Atom utf8_string = XInternAtom(display, "UTF8_STRING", False);
++    XChangeProperty(display, window, net_wm_name, utf8_string, 8, PropModeReplace,
++                    (const unsigned char *) name, strlen(name));
++    XClassHint class_hint = { (char *) "uxplay", (char *) "UxPlay" };
++    XSetClassHint(display, window, &class_hint);
++
++    XSizeHints size_hints = { 0 };
++    size_hints.flags = USPosition | USSize;
++    size_hints.x = x;
++    size_hints.y = y;
++    size_hints.width = width;
++    size_hints.height = height;
++    XSetWMNormalHints(display, window, &size_hints);
++
++    Atom net_wm_state = XInternAtom(display, "_NET_WM_STATE", False);
++    Atom fullscreen_state = XInternAtom(display, "_NET_WM_STATE_FULLSCREEN", False);
++    XChangeProperty(display, window, net_wm_state, XA_ATOM, 32, PropModeReplace,
++                    (const unsigned char *) &fullscreen_state, 1);
++
++    XMapRaised(display, window);
++    XSync(display, False);
++    return window;
++}
++
+ static void get_X11_Display(X11_Window_t * X11, char *display_name) {
+     X11->display = XOpenDisplay(display_name);
+     X11->window = (Window) NULL;

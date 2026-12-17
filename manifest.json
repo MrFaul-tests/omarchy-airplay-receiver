@@ -1,0 +1,167 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.mrfaul-tests.airplay-receiver",
+  "name": "AirPlay Receiver",
+  "version": "1.0.0",
+  "author": "MrFaul-tests",
+  "license": "GPL-3.0-or-later",
+  "description": "Turn your Omarchy desktop into an AirPlay receiver (UxPlay) for iPhone, iPad, and Mac — screen mirroring, YouTube/HLS casting with MPEG-TS continuity fixes, and AirPlay audio.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "AirPlay Receiver",
+    "description": "Start, stop, and configure an AirPlay receiver (UxPlay) from the Omarchy bar.",
+    "category": "System",
+    "aliases": [
+      "airplay",
+      "uxplay",
+      "cast",
+      "mirror",
+      "iphone",
+      "receiver"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "uxplayPath": "",
+      "receiverName": "",
+      "autoStart": false,
+      "fullscreen": true,
+      "hlsSupport": true,
+      "hlsMaxKbps": 8000,
+      "hlsBufferMs": 5000,
+      "fixedPorts": true,
+      "noFreeze": true,
+      "h265Mirror": false,
+      "landscapeAspect": "1.97",
+      "videoSink": "auto",
+      "softwareDecode": false,
+      "preferredLang": ""
+    },
+    "schema": [
+      {
+        "key": "uxplayPath",
+        "type": "path",
+        "label": "UxPlay executable",
+        "defaultValue": "",
+        "description": "Optional path to uxplay. Leave empty to auto-detect ~/.local/bin/uxplay or uxplay in PATH."
+      },
+      {
+        "key": "receiverName",
+        "type": "string",
+        "label": "Receiver name",
+        "defaultValue": "",
+        "description": "AirPlay name visible on iPhone, iPad, and Mac. Leave empty to use your hostname."
+      },
+      {
+        "key": "autoStart",
+        "type": "boolean",
+        "label": "Start automatically",
+        "defaultValue": false,
+        "description": "Start the AirPlay receiver automatically when Omarchy shell launches."
+      },
+      {
+        "key": "fullscreen",
+        "type": "boolean",
+        "label": "Start fullscreen",
+        "defaultValue": true,
+        "description": "Open mirroring and HLS video windows fullscreen (press F11 or Left Alt+Enter to toggle)."
+      },
+      {
+        "key": "hlsSupport",
+        "type": "boolean",
+        "label": "YouTube & HLS video casting",
+        "defaultValue": true,
+        "description": "Enable native AirPlay HLS video playback (-hls) for YouTube and compatible apps."
+      },
+      {
+        "key": "hlsMaxKbps",
+        "type": "integer",
+        "label": "HLS max bitrate (kbps)",
+        "min": 0,
+        "max": 40000,
+        "step": 1000,
+        "defaultValue": 8000,
+        "description": "Target HLS bitrate cap in kbps (0 = automatic, 4000 ≈ 720p, 8000 ≈ 1080p60)."
+      },
+      {
+        "key": "hlsBufferMs",
+        "type": "integer",
+        "label": "HLS network buffer (ms)",
+        "min": 1000,
+        "max": 20000,
+        "step": 1000,
+        "defaultValue": 5000,
+        "description": "GStreamer playbin3 network buffer duration in milliseconds (requires patched UxPlay)."
+      },
+      {
+        "key": "fixedPorts",
+        "type": "boolean",
+        "label": "Use fixed firewall ports",
+        "defaultValue": true,
+        "description": "Bind fixed AirPlay ports (-p: TCP 7000,7001,7100; UDP 6000,6001,7011) for UFW rules."
+      },
+      {
+        "key": "noFreeze",
+        "type": "boolean",
+        "label": "Close window on disconnect",
+        "defaultValue": true,
+        "description": "Close the video window cleanly when the sender disconnects (-nofreeze)."
+      },
+      {
+        "key": "h265Mirror",
+        "type": "boolean",
+        "label": "Enable HEVC (H.265) mirroring",
+        "defaultValue": false,
+        "description": "Allow H.265/4K screen mirroring (-h265). Useful on newer iPhones/Macs with fast HEVC decoding."
+      },
+      {
+        "key": "landscapeAspect",
+        "type": "enum",
+        "label": "Landscape mirroring crop",
+        "options": [
+          "off",
+          "1.97",
+          "1.78"
+        ],
+        "defaultValue": "1.97",
+        "description": "Optional side crop for wide iPhone landscape mirroring (requires patched UxPlay): off = original, 1.97 = balanced, 1.78 = fill 16:9."
+      },
+      {
+        "key": "videoSink",
+        "type": "enum",
+        "label": "GStreamer video sink",
+        "options": [
+          "auto",
+          "xvimagesink",
+          "waylandsink",
+          "glimagesink",
+          "vaapisink",
+          "vulkansink"
+        ],
+        "defaultValue": "auto",
+        "description": "Video output backend. Leave on auto for automatic detection across AMD, Intel, and NVIDIA."
+      },
+      {
+        "key": "softwareDecode",
+        "type": "boolean",
+        "label": "Force software decoding (-avdec)",
+        "defaultValue": false,
+        "description": "Use FFmpeg CPU decoding instead of GPU hardware decoders if your GPU driver shows artifacts."
+      },
+      {
+        "key": "preferredLang",
+        "type": "string",
+        "label": "Preferred HLS audio language",
+        "defaultValue": "",
+        "description": "Optional colon-separated language codes for YouTube multi-audio videos (e.g. en or en:de)."
+      }
+    ]
+  }
+}
