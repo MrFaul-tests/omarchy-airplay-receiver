@@ -542,7 +542,7 @@ index 95ad87c..d1cb47b 100644
  //called by the POST /play handler
  bool request_media_data(void *media_data_store, const char *primary_url, const char * session_id);
 diff --git a/lib/http_handlers.h b/lib/http_handlers.h
-index 7984be8..40b43da 100644
+index 7984be8..c1014a2 100644
 --- a/lib/http_handlers.h
 +++ b/lib/http_handlers.h
 @@ -179,7 +179,11 @@ http_handler_set_property(raop_conn_t *conn,
@@ -600,32 +600,7 @@ index 7984be8..40b43da 100644
              free(playlist);
              store_master_playlist(airplay_video, new_master);
              create_media_data_store(airplay_video, uri_list, num_uri);
-@@ -889,8 +911,22 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
- 
-     /* we only support HLS if the playback location is terminated by "/master.m3u8" */
-     const char *uri_suffix = strstr(playback_location, "/master.m3u8");
--    if (!uri_suffix) { 
--        logger_log(raop->logger, LOGGER_ERR, "Content-Location has unsupported form:\n%s\n", playback_location);	    
-+    if (!uri_suffix && (!strncmp(playback_location, "http://", strlen("http://")) ||
-+                        !strncmp(playback_location, "https://", strlen("https://")))) {
-+        /* local patch: a direct media URL (e.g. a video file from a web browser, clientProcName
-+           com.apple.WebKit.GPU): there are no playlists for the client to fetch (FCUP), so the
-+           media player fetches the URL itself */
-+        logger_log(raop->logger, LOGGER_INFO, "direct (non-HLS) media URL: the media player will fetch it");
-+        set_playback_location(airplay_video, playback_location, strlen(playback_location));
-+        raop->callbacks.on_video_play(raop->callbacks.cls, get_playback_location(airplay_video),
-+                                      get_start_position_seconds(airplay_video));
-+        plist_mem_free(playback_location);
-+        if (req_root_node) {
-+            plist_free(req_root_node);
-+        }
-+        return;
-+    } else if (!uri_suffix) {
-+        logger_log(raop->logger, LOGGER_ERR, "Content-Location has unsupported form:\n%s\n", playback_location);
-         goto play_error;
-     } else {
-         size_t len = strlen(get_uri_local_prefix(airplay_video)) + strlen(uri_suffix);
-@@ -966,8 +1002,14 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
+@@ -966,8 +988,14 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
          return;
      }
      airplay_video_t *airplay_video = (airplay_video_t *) hls_get_current_video(raop);

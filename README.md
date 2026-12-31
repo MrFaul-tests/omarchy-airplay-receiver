@@ -13,7 +13,7 @@ Built around [UxPlay](https://github.com/FDH2/UxPlay) and GStreamer, this plugin
 - **Smooth YouTube & HLS casting (with included UxPlay patch)** — fixes three major Linux/GStreamer HLS issues out of the box:
   - **YouTube MPEG-TS continuity fix:** strips YouTube's malformed 0-payload stuffing packets (`afc=3, adaptation_field_length=183`) and keeps MPEG-TS continuity counters continuous across HLS segment boundaries inside `tsdemux`, eliminating the every-5-second frame drops and pixel corruption.
   - **Single-variant SDR-first HLS selection:** keeps one optimal SDR H.264 (or HD VP9/HEVC fallback) variant in `master.m3u8` within your configured bitrate cap, preventing `hlsdemux2` mid-stream codec/resolution switches, 10-bit HDR conversion overhead, and slow software AV1 stalls.
-  - **Generic HLS & direct video URL support:** supports non-YouTube HLS services with relative playlist URIs and direct browser video URLs, plus multi-monitor primary-display fullscreen and optional landscape aspect-ratio crop for wide iPhone screens.
+  - **Generic HLS support:** supports non-YouTube HLS services with relative playlist URIs, plus multi-monitor primary-display fullscreen and optional landscape aspect-ratio crop for wide iPhone screens.
 - **Theme, bar & language native** — follows Omarchy themes live, works on horizontal and vertical bars, ships English and Russian translations (`i18n/`), and exposes IPC commands for Hyprland keybindings.
 
 ## Requirements
